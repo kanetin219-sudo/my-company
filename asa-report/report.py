@@ -122,8 +122,24 @@ def adrows(k,p):
         for a in e:
             g=lambda x:x.get('value') if isinstance(x,dict) else x
             r=a.get('results') or {}; rv=(r.get('values') or [{}])[0].get('value') if isinstance(r,dict) else None
-            out[a['id']]=dict(name=str(a.get('name','')).strip(),s=num(g(a.get('amount_spent'))) or 0,r=num(rv) or 0,pv=num(g(a.get('omni_purchase_values'))) or 0,st=str(a.get('effective_status') or ''))
+            out[a['id']]=dict(name=str(a.get('name','')).strip(),s=num(g(a.get('amount_spent'))) or 0,r=num(rv) or 0,pv=num(g(a.get('omni_purchase_values'))) or 0,rg=num(g(a.get('omni_complete_registration'))) or 0,cp=str(a.get('campaign_name') or ''),st=str(a.get('effective_status') or ''))
     return out
+def ever(p):
+    # kaimonの広告費はPintooキャンペーンを除く（2027-01-01 本人指定）。ファイルが無い・キャンペーン名が無い時は None
+    if not glob.glob(f'{ADS}/kaimon_{p}*.txt'): return None
+    try: e=adrows('kaimon',p)
+    except Exception: return None
+    if any(not x['cp'] for x in e.values()): return None
+    return [x for x in e.values() if 'pintoo' not in x['cp'].lower()]
+def kaimon_top():
+    d,m=ever('d'),ever('m')
+    if d is None or m is None:
+        return [('広告からの登録',ct(V['kaimon']['reg'],'件'),ct(V['kaimon']['reg_m'],'件'),'Pintoo込み'),('広告費',yen(V['kaimon']['ad']),yen(V['kaimon']['ad_m']),'Pintoo込み')]
+    f=lambda e,c:sum(x[c] for x in e)
+    return [('広告からの登録',ct(f(d,'rg'),'件'),ct(f(m,'rg'),'件'),''),('広告費',yen(f(d,'s')),yen(f(m,'s')),'')]
+def kaimon_sheet():
+    out=funnel('kaimon',{'F':('リスト','人'),'G':('動画視聴','件'),'H':('個別面談','件')})
+    return [(n,p,m,'集計表'+w[:-1]+'まで' if w.endswith('分') else w) for n,p,m,w in out]
 def adlive(k):
     try: e=adrows(k,'live')
     except Exception: return None
@@ -173,29 +189,40 @@ def ads_all(k,unit,sheet):
         names={x:x for x in set(w)|set(ms)}
         lv=adlive(k)
         if lv: actset=set(lv)
+        em=ever('m') if k=='kaimon' else None
+        if em is not None:
+            sp=collections.defaultdict(float)
+            for x in em: sp[x['name']]+=x['s']
+            old=b<M
+            if old: w,TS,TR={},0.0,0.0
+            if not lv: actset=set(sp)
+            for n in actset:
+                if n in sp or n in w: w.setdefault(n,dict(name=n,s=0.0,r=0.0,pv=0)); names[n]=n
     else:
-        actset=None; mm={}; lv=None; w=adrows(k,'7d'); m=adrows(k,'m'); a,b=dt.date.fromordinal(D.toordinal()-6),D; src='Meta'
+        actset=None; mm={}; lv=None; em=None; w=adrows(k,'7d'); m=adrows(k,'m'); a,b=dt.date.fromordinal(D.toordinal()-6),D; src='Meta'
         ms={i:x['s'] for i,x in m.items()}; sd={i:x['pv'] for i,x in m.items()} if sheet=='meta' else None
         al={**m,**w}; cnt=collections.Counter(x['name'] for x in al.values())
         names={i:al[i]['name']+(f'（{sum(1 for j in sorted(al) if j<=i and al[j]["name"]==al[i]["name"])}本目）' if cnt[al[i]['name']]>1 else '') for i in al}
     if not w: raise ValueError('広告ごとの数が無い')
     act={i:x for i,x in w.items() if (i in actset if actset is not None else x['s']>0)}; other=sum(v for i,v in (sd or {}).items() if i not in act)
     nodata=sorted(n for n in (lv or ()) if n not in w)
-    mcol=bool(mm) and k=='kaimon'; other_m=sum(v for i,v in (mm or {}).items() if i not in act) if mcol else 0
+    mcol=(bool(mm) or em is not None) and k=='kaimon'; other_m=sum(v for i,v in (mm or {}).items() if i not in act) if mcol else 0
     S_=sum(x['s'] for x in act.values()); Q=sum(x['r'] for x in act.values()); A=S_/Q if Q else None
     if actset is not None: Q=TR; A=TS/TR if TR else None
     ro=lambda i:'－' if sd is None or not ms.get(i) else f'{(sd.get(i) or 0)/ms[i]*100:,.0f}%'
     rows=[]
     for i,x in act.items():
         c=x['s']/x['r'] if x['r'] else None
-        if c is not None and A and x['r']>=2 and c<=0.5*A: t='めっちゃいい'
+        if em is not None and not x['s'] and not x['r']: t=''
+        elif c is not None and A and x['r']>=2 and c<=0.5*A: t='めっちゃいい'
         elif c is not None and A and x['r']>=2 and c<=0.7*A: t='いい'
         elif c is None and (A is None or x['s']>=A): t='0件・見直し'
         elif c is not None and A and c>=1.5*A: t='高い・見直し'
         else: t=''
-        rows.append(((0,c) if c is not None else (1,-x['s']),dict(name=names[i],s=f'{x["s"]:,.0f}円',r=f'{int(x["r"])}',c='－' if c is None else f'{c:,.0f}円',t=t,ro=ro(i),m=f'{int(mm.get(i,0))}件' if mcol else '')))
+        rows.append(((0,c) if c is not None else (1,-x['s']),dict(name=names[i],s=f'{(x["s"] if em is None else sp.get(i,0.0)):,.0f}円',r='－' if em is not None and old else f'{int(x["r"])}',c='－' if c is None else f'{c:,.0f}円',t=t,ro=ro(i),m='－' if em is not None and old else f'{int(mm.get(i,0))}件' if mcol else '')))
     tsuki=actset is not None
-    return dict(win=f'{md(a)}〜{md(b)}・{src}',A=A,Q=int(Q),n=len(act),colh='今月の広告費' if tsuki else '7日の広告費',alab=(f'今月全体 1件{A:,.0f}円（止めた広告も入れて{int(Q)}' if tsuki else f'平均 1件{A:,.0f}円（{len(act)}本で{int(Q)}') if A else '',rows=[r for _,r in sorted(rows,key=lambda z:z[0])],other=other,roas=sd is not None,mcol=mcol,other_m=other_m,nodata=nodata,live=bool(lv))
+    win=f'{md(a)}〜{md(b)}・{src}' if em is None else f'広告費は{md(D)}まで・リストは{D.month}月分の記入待ち' if old else f'広告費は{md(D)}まで・リストと単価は{md(b)}まで'
+    return dict(win=win,A=A,Q=int(Q),n=len(act),colh='今月の広告費' if tsuki else '7日の広告費',alab=(f'今月全体 1件{A:,.0f}円（止めた広告も入れて{int(Q)}' if tsuki else f'平均 1件{A:,.0f}円（{len(act)}本で{int(Q)}') if A else '',rows=[r for _,r in sorted(rows,key=lambda z:z[0])],other=other,roas=sd is not None,mcol=mcol,other_m=other_m,nodata=nodata,live=bool(lv))
 def adsafe(k,unit,sheet):
     try: return ads_all(k,unit,sheet)
     except Exception as e: return dict(err=type(e).__name__)
@@ -210,7 +237,7 @@ def adlines(x,unit):
 
 S=[('着物リメイク','#8c3b4a',kouza('kimono','B')),('うちの子再現','#b8662b',kouza('uchinoko','C')),
 ('むぎ','#8a6d1f',safe(mugi,'LINE登録')+safe(lambda:ad('mugi')+[('単発の購入',ct(V['mugi']['buy'],'件'),ct(V['mugi']['buy_m'],'件'),'')],'広告費')),
-('kaimon','#2f5d8a',safe(lambda:[('広告からの登録',ct(V['kaimon']['reg'],'件'),ct(V['kaimon']['reg_m'],'件'),'')]+ad('kaimon'),'広告費')+safe(lambda:funnel('kaimon',{'F':('リスト','人'),'G':('動画視聴','件'),'H':('個別面談','件')}),'リスト')),
+('kaimon','#2f5d8a',safe(kaimon_top,'広告費')+safe(kaimon_sheet,'リスト')),
 ('まき','#5a4a86',safe(maki,'実登録')+safe(lambda:ad('maki'),'広告費')),('アネラ大分','#2f6f55',safe(anella,'レジ締め')+safe(riyo,'就労の利用者')),('かねちんYouTube','#b3261e',safe(youtube,'再生数'))]
 T=f"{md(D)}({'月火水木金土日'[D.weekday()]})"; O=sys.argv[2]
 AD={n:(u,adsafe(k,u,sh)) for n,k,u,sh in (('着物リメイク','kimono','リスト','sheet'),('うちの子再現','uchinoko','リスト','sheet'),('kaimon','kaimon','リスト','sheet'),('むぎ','mugi','購入','meta'),('まき','maki','登録',None))}
